@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -24,6 +25,15 @@ class RateDecision:
         }
 
 
+def _validate_cost(cost) -> float:
+    if isinstance(cost, bool):
+        raise ValueError("cost must be a non-negative finite number")
+    val = float(cost)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError("cost must be a non-negative finite number")
+    return val
+
+
 class TokenBucketLimiter:
     def __init__(self, capacity=10, refill_rate=1.0, clock=time.monotonic):
         if capacity < 1 or refill_rate <= 0:
@@ -35,16 +45,18 @@ class TokenBucketLimiter:
         self._lock = asyncio.Lock()
 
     async def allow(self, key, cost=1.0):
+        cost_val = _validate_cost(cost)
         now = self.clock()
         async with self._lock:
             tokens, updated = self._buckets.get(key, (self.capacity, now))
-            tokens = min(self.capacity, tokens + (now - updated) * self.refill_rate)
-            if tokens >= cost:
-                tokens -= cost
+            elapsed = max(0.0, now - updated)
+            tokens = min(self.capacity, tokens + elapsed * self.refill_rate)
+            if tokens >= cost_val:
+                tokens -= cost_val
                 self._buckets[key] = (tokens, now)
                 return RateDecision(True, int(self.capacity), int(tokens), 0.0)
             self._buckets[key] = (tokens, now)
-            retry_after = (cost - tokens) / self.refill_rate
+            retry_after = (cost_val - tokens) / self.refill_rate
             return RateDecision(False, int(self.capacity), int(tokens), retry_after)
 
 
@@ -59,14 +71,15 @@ class SlidingWindowLimiter:
         self._lock = asyncio.Lock()
 
     async def allow(self, key, cost=1):
+        cost_val = int(_validate_cost(cost))
         now = self.clock()
         cutoff = now - self.window_seconds
         async with self._lock:
             events = self._events.setdefault(key, deque())
             while events and events[0] <= cutoff:
                 events.popleft()
-            if len(events) + cost <= self.limit:
-                events.extend([now] * int(cost))
+            if len(events) + cost_val <= self.limit:
+                events.extend([now] * cost_val)
                 return RateDecision(True, self.limit, self.limit - len(events), 0.0)
             retry_after = max(0.0, events[0] + self.window_seconds - now) if events else 0.0
             return RateDecision(False, self.limit, max(0, self.limit - len(events)), retry_after)
@@ -80,6 +93,8 @@ class RedisFixedWindowStore:
         self.prefix = prefix
 
     async def allow(self, key, limit, window_seconds):
+        if int(limit) < 1 or float(window_seconds) <= 0:
+            raise ValueError("limit and window_seconds must be positive")
         bucket = int(time.time() // window_seconds)
         redis_key = f"{self.prefix}{key}:{bucket}"
         count = await self.client.incr(redis_key)
